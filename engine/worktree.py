@@ -13,6 +13,7 @@ worktree phải báo lỗi thay vì tự chuyển sang workspace khác.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -358,6 +359,12 @@ async def merge(sub_sid: str, src_sid: str, parent_sid: str, parent_ws) -> dict:
     if not checkpoints.ensure_exact_attributes(repo):
         return {"ok": False, "message": "không thể đặt quy tắc byte-exact cho repo; patch chưa được áp",
                 "files": 0, "checkpoint_created": bool(checkpoint)}
+    # What the parent holds at the paths of the patch, read before the apply: the comparison
+    # afterwards needs it where the parent itself had changed a path since the fork point.
+    before = await _states_before(wt, parent_ws, sub_sid)
+    if before is None:
+        return {"ok": False, "message": "không thể đọc trạng thái trước khi gộp; patch chưa được áp",
+                "files": 0, "checkpoint_created": bool(checkpoint)}
     try:
         rc, _out, _err = await _run_binary_git(
             GIT, ["-C", str(parent_ws), "--git-dir", str(repo), "--work-tree", str(parent_ws),
@@ -372,7 +379,7 @@ async def merge(sub_sid: str, src_sid: str, parent_sid: str, parent_ws) -> dict:
                             "Hãy kiểm tra trước khi thử lại.") + warning,
                 "files": 0, "checkpoint_created": bool(checkpoint)}
     # Exit code 0 does not prove the patch was applied; compare with the work folder.
-    mismatched = await _paths_not_applied(wt, parent_ws, sub_sid)
+    mismatched = await _paths_not_applied(wt, parent_ws, sub_sid, before)
     if mismatched is None or mismatched:
         return {"ok": False,
                 "message": ("Git báo đã áp patch nhưng workspace không khớp worktree"
@@ -396,28 +403,123 @@ def _entry_state(path: Path):
     return None
 
 
-async def _paths_not_applied(wt: Path, parent_ws, sub_sid: str) -> list[str] | None:
-    """Paths of the patch whose parent content differs from the work folder; None if unknown.
+def _fingerprint(state):
+    """A small stand-in for one ``_entry_state`` value, to compare it with a later one."""
+    if state is None:
+        return None
+    return (state[0], len(state[1]), hashlib.sha256(state[1]).digest())
 
-    The work folder was just staged, so ``diff --name-only`` against the branch lists exactly
-    the paths of the patch. ``--no-renames`` lists both sides of a rename.
+
+async def _same_as_fork(wt: Path, sub_sid: str, rel: str, state) -> bool:
+    """Whether ``state`` is, byte for byte, what the fork point holds at one path.
+
+    The fork point is the branch of the work folder. Git is asked for the object ID there, and
+    the ID of ``state`` is computed here, so the content of the fork point is not read. A file
+    mode is not compared, as elsewhere in this check. Raises if Git cannot be asked.
+    """
+    rc, raw, _err = await _run_binary_git(
+        GIT, ["--literal-pathspecs", "-C", str(wt), "ls-tree", "-z", f"iso/{sub_sid}", "--", rel],
+        _git_env(), stdout_limit=WORKTREE_APPLY_STDOUT_LIMIT, stderr_limit=WORKTREE_GIT_STDERR_LIMIT,
+        timeout=WORKTREE_GIT_TIMEOUT)
+    if rc != 0:
+        raise RuntimeError("ls-tree failed")
+    if not raw:
+        return state is None
+    if state is None or state[0] == "other":
+        return False
+    meta = raw.split(b"\t", 1)[0].split()  # "<mode> <type> <object>\t<path>\0"
+    if len(meta) != 3 or meta[1] != b"blob":
+        return False
+    # A blob's ID is the hash of "blob <size>\0<content>"; 40 hexadecimal digits mean SHA-1.
+    digest = hashlib.new("sha1" if len(meta[2]) == 40 else "sha256", usedforsecurity=False)
+    digest.update(b"blob %d\0" % len(state[1]))
+    digest.update(state[1])
+    return digest.hexdigest().encode("ascii") == meta[2]
+
+
+async def _patch_paths(wt: Path, sub_sid: str) -> list[tuple[str, str | None]] | None:
+    """The paths of the patch as (path, source); None if unknown.
+
+    ``source`` is the path that a renamed or copied file comes from, else None. The work folder
+    was just staged, so ``diff --name-status`` against the branch lists the paths of the patch,
+    with the renames that the patch itself has: it is the same diff without ``--binary``.
+    """
+    rc, raw, _err = await _run_binary_git(
+        GIT, ["-C", str(wt), "diff", "--name-status", "-z", f"iso/{sub_sid}", "--"],
+        _git_env(), stdout_limit=WORKTREE_PATCH_LIMIT, stderr_limit=WORKTREE_GIT_STDERR_LIMIT,
+        timeout=WORKTREE_GIT_TIMEOUT)
+    if rc != 0:
+        return None
+    import os
+    fields = raw.split(b"\0")
+    paths: list[tuple[str, str | None]] = []
+    at = 0
+    while at < len(fields) and fields[at]:
+        if fields[at][:1] in (b"R", b"C"):  # "R<score>", source, destination
+            source, rel = os.fsdecode(fields[at + 1]), os.fsdecode(fields[at + 2])
+            if fields[at][:1] == b"R":
+                paths.append((source, None))
+            paths.append((rel, source))
+            at += 3
+        else:
+            paths.append((os.fsdecode(fields[at + 1]), None))
+            at += 2
+    return paths
+
+
+async def _states_before(wt: Path, parent_ws, sub_sid: str) -> dict | None:
+    """For every path of the patch, before the apply: what the parent holds there, and whether
+    the parent has changed the path since the fork point. None if that cannot be read.
+
+    A renamed or copied file also counts as changed by the parent when its source is: the
+    parent's change arrives at the new path together with the patch.
     """
     try:
-        rc, raw, _err = await _run_binary_git(
-            GIT, ["-C", str(wt), "diff", "--name-only", "-z", "--no-renames", f"iso/{sub_sid}", "--"],
-            _git_env(), stdout_limit=WORKTREE_PATCH_LIMIT, stderr_limit=WORKTREE_GIT_STDERR_LIMIT,
-            timeout=WORKTREE_GIT_TIMEOUT)
-        if rc != 0:
+        paths = await _patch_paths(wt, sub_sid)
+        if paths is None:
             return None
-        import os
+        parent = Path(parent_ws)
+        seen: dict[str, tuple] = {}
+
+        async def look(rel: str) -> tuple:
+            if rel not in seen:
+                state = _entry_state(parent / rel)
+                seen[rel] = (_fingerprint(state), not await _same_as_fork(wt, sub_sid, rel, state))
+            return seen[rel]
+
+        before: dict[str, tuple] = {}
+        for rel, source in paths:
+            mark, changed = await look(rel)
+            if source is not None and not changed:
+                changed = (await look(source))[1]
+            before[rel] = (mark, changed)
+        return before
+    except Exception:
+        return None
+
+
+async def _paths_not_applied(wt: Path, parent_ws, sub_sid: str, before: dict) -> list[str] | None:
+    """Paths of the patch that do not hold what the merge should have left; None if unknown.
+
+    Afterwards a path must equal the work folder. It cannot where the parent had changed it
+    since the fork point (``before``): the file then holds both changes. There it is enough that
+    the apply changed the content, or, where the patch itself changes no content (a file mode
+    alone), that it left the content as it was.
+    """
+    try:
         parent = Path(parent_ws)
         bad: list[str] = []
-        for item in raw.split(b"\0"):
-            if not item:
+        for rel, (mark, changed_by_parent) in before.items():
+            now = _entry_state(parent / rel)
+            want = _entry_state(wt / rel)
+            if now == want:
                 continue
-            rel = os.fsdecode(item)
-            if _entry_state(parent / rel) != _entry_state(wt / rel):
-                bad.append(rel)
+            if changed_by_parent:
+                if _fingerprint(now) != mark:
+                    continue
+                if await _same_as_fork(wt, sub_sid, rel, want):
+                    continue
+            bad.append(rel)
         return bad
     except Exception:
         return None
